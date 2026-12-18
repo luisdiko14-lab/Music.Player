@@ -63,6 +63,58 @@ const defaultYoutubeVideoId = "0mkhdIo2DGw";
 const youtubeVideoIdPattern = /^[A-Za-z0-9_-]{11}$/;
 const youtubePlaylistIdPattern = /^[A-Za-z0-9_-]{2,128}$/;
 
+function loadingDurationForBytes(bytes) {
+  const megabytes = Number(bytes) / (1024 * 1024);
+  if (megabytes < 1) return 2;
+  if (megabytes < 2) return 4;
+  if (megabytes < 5) return 4;
+  if (megabytes < 20) return 10;
+  return 25;
+}
+
+function showFileLoading(title = "Loading file", detail = "Preparing local media", durationSeconds = 2) {
+  const overlay = document.querySelector("#loading-screen");
+  const progress = overlay.querySelector(".loading-progress span");
+  document.querySelector("#loading-title").textContent = title;
+  document.querySelector("#loading-detail").textContent = `Approximate time: ${durationSeconds} seconds`;
+  overlay.hidden = false;
+  progress.style.width = "0%";
+  const startedAt = performance.now();
+  const duration = durationSeconds * 1000;
+  window.clearInterval(overlay.loadingTimer);
+  overlay.loadingTimer = window.setInterval(() => {
+    const elapsed = performance.now() - startedAt;
+    const percent = Math.min(100, elapsed / duration * 100);
+    progress.style.width = `${percent}%`;
+    document.querySelector("#loading-detail").textContent = `Approximate time: ${durationSeconds} seconds`;
+  }, 50);
+  window.setTimeout(() => {
+    window.clearInterval(overlay.loadingTimer);
+    progress.style.width = "100%";
+  }, duration);
+}
+
+function hideFileLoading() {
+  const overlay = document.querySelector("#loading-screen");
+  window.clearInterval(overlay.loadingTimer);
+  overlay.hidden = true;
+}
+
+function applyTheme(theme) {
+  const allowed = new Set(["blue", "ocean", "violet", "forest", "sunset", "rainbow", "mono"]);
+  const nextTheme = allowed.has(theme) ? theme : "blue";
+  document.documentElement.dataset.theme = nextTheme;
+  try { localStorage.setItem("musicPlayer.theme", nextTheme); } catch {}
+  const select = document.querySelector("#theme-select");
+  if (select) select.value = nextTheme;
+}
+
+function initializeTheme() {
+  let saved = "blue";
+  try { saved = localStorage.getItem("musicPlayer.theme") || "blue"; } catch {}
+  applyTheme(saved);
+}
+
 function formatTime(seconds) {
   if (!Number.isFinite(seconds)) return "0:00";
   const minutes = Math.floor(seconds / 60);
@@ -230,6 +282,39 @@ function setLyricsPanel(open) {
   if (open) updateLyricHighlight(state.activeMedia.currentTime || 0);
 }
 
+async function shareTrack(track) {
+  if (!track?.id) {
+    window.alert("Select a local track before sharing.");
+    return;
+  }
+  const password = window.prompt(`Set a password for sharing ${track.name}\nMinimum 4 characters.`)?.trim();
+  if (!password) return;
+  if (password.length < 4 || password.length > 128) {
+    window.alert("Password must contain 4 to 128 characters.");
+    return;
+  }
+  try {
+    const response = await fetch("/api/share", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trackId: track.id, password }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Could not create share link.");
+    const link = `${window.location.origin}${result.url}`;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(link);
+      } catch {
+        // Some desktop/browser runtimes block clipboard writes; show it for manual copy below.
+      }
+    }
+    window.prompt("Protected share link — copy it here", link);
+  } catch (error) {
+    window.alert(error.message);
+  }
+}
+
 function setInspector(track) {
   state.selectedTrack = track;
   const extension = track ? fileExtension(track.name) : "";
@@ -248,6 +333,8 @@ function setInspector(track) {
     : track?.file?.lastModified
       ? new Date(track.file.lastModified).toLocaleDateString()
       : "—";
+  const shareButton = document.querySelector("#share-current-track");
+  if (shareButton) shareButton.disabled = !track?.id;
   const rating = document.querySelector("#track-rating");
   rating.value = String(track?.id ? state.ratings[track.id] || 0 : 0);
   rating.disabled = !track?.id || track.kind === "text";
@@ -990,6 +1077,35 @@ function createLocalPlaylist() {
   saveLocalPlaylists();
 }
 
+function createSmartMix() {
+  const ranked = state.tracks
+    .map((track) => ({
+      track,
+      score: (state.favorites.has(track.id) ? 4 : 0)
+        + (state.ratings[track.id] || 0)
+        + (state.recentTrackIds.includes(track.id) ? 2 : 0),
+    }))
+    .filter(({ score }) => score > 0)
+    .sort((first, second) => second.score - first.score)
+    .slice(0, 25)
+    .map(({ track }) => track.id);
+  if (!ranked.length) {
+    document.querySelector("#local-playlist-status").textContent = "Favorite, rate, or play tracks before creating a smart mix.";
+    return;
+  }
+  const playlist = {
+    id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`,
+    name: "Smart mix",
+    trackIds: ranked,
+  };
+  const existing = state.playlists.findIndex((item) => item.name === "Smart mix");
+  if (existing >= 0) state.playlists[existing] = playlist;
+  else state.playlists.push(playlist);
+  state.activePlaylistId = playlist.id;
+  document.querySelector("#local-playlist-status").textContent = `Smart mix updated with ${ranked.length} tracks.`;
+  saveLocalPlaylists();
+}
+
 function selectLocalPlaylist(id) {
   state.activePlaylistId = state.playlists.some((playlist) => playlist.id === id) ? id : null;
   saveLocalPlaylists();
@@ -1111,6 +1227,8 @@ function startCrossfade(fromPlayer, toPlayer, durationSeconds) {
 function playTrack(index, options = {}) {
   const track = state.tracks[index];
   if (!track) return;
+  const loadingSeconds = loadingDurationForBytes(track.size);
+  showFileLoading(track.name, "Preparing local media", loadingSeconds);
   if (state.crossfadeTimer) cancelCrossfade();
   let crossfadeFrom = options.crossfadeFrom;
   const fadeSeconds = Math.max(0, Number(options.fadeSeconds) || state.crossfadeSeconds);
@@ -1118,6 +1236,8 @@ function playTrack(index, options = {}) {
     crossfadeFrom = null;
   }
   state.currentIndex = index;
+  state.selectedTrack = track;
+  document.querySelector("#share-current-track").disabled = false;
   if (options.fromQueue) {
     const queuedIndex = state.queue.indexOf(track.id);
     if (queuedIndex >= 0) {
@@ -1129,8 +1249,6 @@ function playTrack(index, options = {}) {
   setInspector(track);
   const player = selectMediaElement(track, { preservePrevious: Boolean(crossfadeFrom) });
   player.volume = crossfadeFrom ? 0 : 1;
-  player.src = trackUrl(track);
-  player.load();
   document.querySelector("#current-title").textContent = track.name;
   document.querySelector("#current-subtitle").textContent = `${track.type === "video" ? "VIDEO" : "LOCAL FILE"} · ${formatSize(track.size)}`;
   document.querySelector("#track-extension").textContent = fileExtension(track.name).slice(1).toUpperCase();
@@ -1141,7 +1259,12 @@ function playTrack(index, options = {}) {
   renderTracks();
   loadTrackLyrics(track);
   if (window.innerWidth <= 860) toggleInspector(false);
-  player.play().then(() => {
+  window.setTimeout(() => {
+    hideFileLoading();
+    player.src = trackUrl(track);
+    player.load();
+    ensureAudioGraph();
+    player.play().then(() => {
     ensureAudioGraph();
     if (crossfadeFrom && state.activeMedia === player) startCrossfade(crossfadeFrom, player, fadeSeconds);
   }).catch(() => {
@@ -1149,10 +1272,11 @@ function playTrack(index, options = {}) {
       crossfadeFrom.volume = 1;
       crossfadeFrom.play().catch(() => {});
     }
-    player.volume = 1;
-    document.querySelector("#playback-status").textContent = "READY · PRESS PLAY";
-    document.querySelector("#play-button").innerHTML = 'PLAY <span aria-hidden="true">▶</span>';
-  });
+      player.volume = 1;
+      document.querySelector("#playback-status").textContent = "READY · PRESS PLAY";
+      document.querySelector("#play-button").innerHTML = 'PLAY <span aria-hidden="true">▶</span>';
+    });
+  }, loadingSeconds * 1000);
 }
 
 function currentPlaylistIndexStep(direction) {
@@ -1275,7 +1399,14 @@ function renderEqualizerControls() {
   });
   document.querySelector("#equalizer-preset").value = state.eqPreset;
   state.eqFilters.forEach((filter, index) => {
-    if (Number.isFinite(state.eqGains[index])) filter.gain.value = state.eqGains[index];
+    if (Number.isFinite(state.eqGains[index])) {
+      if (state.audioContext) {
+        filter.gain.cancelScheduledValues(state.audioContext.currentTime);
+        filter.gain.setTargetAtTime(state.eqGains[index], state.audioContext.currentTime, 0.012);
+      } else {
+        filter.gain.value = state.eqGains[index];
+      }
+    }
   });
 }
 
@@ -1554,9 +1685,14 @@ async function findDuplicateFiles() {
   }
 }
 
-function activateView(name) {
+function activateView(name, updateUrl = true) {
+  if (name !== "youtube") exitYoutubeModes();
   for (const panel of document.querySelectorAll(".view-panel")) panel.hidden = panel.id !== `view-${name}`;
   if (name === "youtube") initializeYoutubePlayer();
+  if (updateUrl) {
+    const route = name === "library" ? "/library/v2" : `/${name}/v2`;
+    if (window.location.pathname !== route) window.history.pushState({ view: name }, "", route);
+  }
   for (const button of document.querySelectorAll(".nav-item")) {
     const active = button.dataset.view === name;
     button.classList.toggle("active", active);
@@ -1615,11 +1751,12 @@ function youtubeEmbedUrl(selection) {
   const parameters = new URLSearchParams({
     rel: "0",
     enablejsapi: "1",
+    playsinline: "1",
     origin: window.location.origin,
     widget_referrer: window.location.href,
   });
   if (selection.playlistId) parameters.set("list", selection.playlistId);
-  return `https://www.youtube-nocookie.com${path}?${parameters}`;
+  return `https://www.youtube.com${path}?${parameters}`;
 }
 
 function youtubeCanonicalUrl(selection) {
@@ -1684,7 +1821,7 @@ function initializeYoutubePlayer() {
             100: "This YouTube video is unavailable or private.",
             101: "The video owner does not allow embedded playback.",
             150: "The video owner does not allow embedded playback.",
-            153: "YouTube did not receive a valid referrer. Restart Music.Player and update WebView2, or open the video directly on YouTube.",
+            153: "YouTube could not verify this desktop embed's referrer. The standard embed is active; open the video directly on YouTube if playback remains blocked.",
           };
           const status = document.querySelector("#youtube-status");
           status.dataset.state = "error";
@@ -1707,6 +1844,15 @@ function setYoutubePlaybackSpeed() {
   applyYoutubePlaybackSpeed();
 }
 
+function syncYoutubeRoute(selection, push = true) {
+  if (window.location.pathname !== "/" && window.location.pathname !== "/ytplayer/v2/url") return;
+  const canonicalUrl = youtubeCanonicalUrl(selection);
+  const routeUrl = `/ytplayer/v2/url?=${encodeURIComponent(canonicalUrl)}`;
+  if (window.location.pathname === "/ytplayer/v2/url" && window.location.search === `?=${encodeURIComponent(canonicalUrl)}`) return;
+  if (push) window.history.pushState({ youtubeSelection: selection }, "", routeUrl);
+  else window.history.replaceState({ youtubeSelection: selection }, "", routeUrl);
+}
+
 function updateYoutubeEmbed(selection, persist = true, playNow = false) {
   if (!isValidYoutubeSelection(selection)) return false;
   currentYoutubeSelection = { videoId: selection.videoId || null, playlistId: selection.playlistId || null };
@@ -1722,6 +1868,7 @@ function updateYoutubeEmbed(selection, persist = true, playNow = false) {
     document.querySelector("#youtube-embed").src = youtubeEmbedUrl(currentYoutubeSelection);
   }
   document.querySelector("#youtube-open-link").href = youtubeCanonicalUrl(currentYoutubeSelection);
+  syncYoutubeRoute(currentYoutubeSelection, persist);
   if (persist) {
     try {
       localStorage.setItem("musicPlayer.youtubeSelection", JSON.stringify(currentYoutubeSelection));
@@ -1734,15 +1881,17 @@ function updateYoutubeEmbed(selection, persist = true, playNow = false) {
 
 function initializeYoutubeEmbed() {
   let selection = { videoId: defaultYoutubeVideoId, playlistId: null };
-  try {
-    const savedSelection = JSON.parse(localStorage.getItem("musicPlayer.youtubeSelection"));
-    if (isValidYoutubeSelection(savedSelection)) selection = savedSelection;
+  if (window.location.pathname === "/ytplayer/v2/url") {
+    let routeValue = window.location.search.slice(1);
+    if (routeValue.startsWith("=")) routeValue = routeValue.slice(1);
     else {
-      const savedVideoId = localStorage.getItem("musicPlayer.youtubeVideoId");
-      if (savedVideoId && youtubeVideoIdPattern.test(savedVideoId)) selection = { videoId: savedVideoId, playlistId: null };
+      const routeParameters = new URLSearchParams(window.location.search);
+      routeValue = routeParameters.get("url") || routeParameters.get("v") || routeValue;
     }
-  } catch {
-    // Keep the configured default when storage is unavailable.
+    const routeSelection = /^[A-Za-z0-9_-]{11}$/.test(routeValue)
+      ? { videoId: routeValue, playlistId: null }
+      : parseYoutubeSelection(decodeURIComponent(routeValue));
+    if (routeSelection) selection = routeSelection;
   }
   try {
     const savedSpeed = Number(localStorage.getItem("musicPlayer.youtubePlaybackSpeed"));
@@ -1756,7 +1905,7 @@ function initializeYoutubeEmbed() {
   renderYoutubeQueue();
   document.querySelector("#youtube-status").textContent = selection.videoId === defaultYoutubeVideoId && !selection.playlistId
     ? "Showing your default video."
-    : "Showing your saved selection.";
+    : "Showing the URL from the address bar.";
 }
 
 function handleYoutubeSubmit(event) {
@@ -2103,6 +2252,17 @@ async function toggleYoutubePictureInPicture() {
   }
 }
 
+function exitYoutubeModes() {
+  const view = document.querySelector("#view-youtube");
+  view?.classList.remove("youtube-theater");
+  const theaterButton = document.querySelector("#youtube-theater");
+  if (theaterButton) {
+    theaterButton.setAttribute("aria-pressed", "false");
+    theaterButton.textContent = "Theater";
+  }
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+
 function toggleYoutubeTheater() {
   const view = document.querySelector("#view-youtube");
   const button = document.querySelector("#youtube-theater");
@@ -2112,6 +2272,11 @@ function toggleYoutubeTheater() {
 }
 
 async function toggleYoutubeFullscreen() {
+  const view = document.querySelector("#view-youtube");
+  view.classList.remove("youtube-theater");
+  const theaterButton = document.querySelector("#youtube-theater");
+  theaterButton.setAttribute("aria-pressed", "false");
+  theaterButton.textContent = "Theater";
   const frame = document.querySelector("#youtube-frame");
   const button = document.querySelector("#youtube-fullscreen");
   if (document.fullscreenElement === frame) {
@@ -2399,7 +2564,11 @@ function ensureAudioGraph() {
     state.eqFilters.at(-1).connect(state.analyser);
     state.analyser.connect(state.audioContext.destination);
   }
-  if (state.audioContext.state === "suspended") state.audioContext.resume();
+  if (state.audioContext.state === "suspended") state.audioContext.resume().catch(() => {});
+  state.eqFilters.forEach((filter, index) => {
+    filter.gain.cancelScheduledValues(state.audioContext.currentTime);
+    filter.gain.setTargetAtTime(state.eqGains[index], state.audioContext.currentTime, 0.012);
+  });
   const player = state.activeMedia;
   let source = state.audioSources.get(player);
   if (!source) {
@@ -2534,9 +2703,27 @@ equalizerControlIds.forEach((id, index) => {
   document.querySelector(`#${id}`).addEventListener("input", (event) => setEqualizerBand(index, event.currentTarget.value));
 });
 document.querySelector("#equalizer-preset").addEventListener("change", (event) => setEqualizerPreset(event.currentTarget.value));
+document.querySelector("#volume-slider")?.addEventListener("input", (event) => {
+  const volume = Number(event.currentTarget.value) / 100;
+  for (const player of [audioPlayer, nextAudioPlayer, videoPlayer, streamPlayer]) {
+    player.volume = volume;
+  }
+  document.querySelector("#volume-output").textContent = `${Math.round(volume * 100)}%`;
+  try { localStorage.setItem("musicPlayer.volume", String(volume)); } catch {}
+});
+try {
+  const savedVolume = Number(localStorage.getItem("musicPlayer.volume") || 1);
+  if (Number.isFinite(savedVolume) && savedVolume >= 0 && savedVolume <= 1) {
+    document.querySelector("#volume-slider").value = String(Math.round(savedVolume * 100));
+    document.querySelector("#volume-output").textContent = `${Math.round(savedVolume * 100)}%`;
+  }
+} catch {}
 document.querySelector("#seek-slider").addEventListener("input", (event) => {
   const player = state.activeMedia;
   if (Number.isFinite(player.duration)) player.currentTime = Number(event.currentTarget.value) / 1000 * player.duration;
+});
+document.querySelector("#share-current-track")?.addEventListener("click", () => {
+  shareTrack(state.selectedTrack || state.tracks[state.currentIndex] || null);
 });
 document.querySelector("#inspector-toggle").addEventListener("click", () => toggleInspector());
 document.querySelector("#close-inspector").addEventListener("click", () => toggleInspector(false));
@@ -2548,6 +2735,7 @@ document.querySelector("#lyrics-first-line").addEventListener("change", (event) 
 });
 document.querySelector("#lyrics-import").addEventListener("click", () => document.querySelector("#file-picker").click());
 document.querySelector("#local-playlist-create").addEventListener("click", createLocalPlaylist);
+document.querySelector("#smart-mix-create")?.addEventListener("click", createSmartMix);
 document.querySelector("#local-playlist-select").addEventListener("change", (event) => selectLocalPlaylist(event.currentTarget.value));
 document.querySelector("#local-playlist-add-current").addEventListener("click", addCurrentTrackToPlaylist);
 document.querySelector("#local-playlist-delete").addEventListener("click", deleteLocalPlaylist);
@@ -2607,21 +2795,60 @@ document.querySelector("#youtube-playback-speed").addEventListener("change", set
 document.querySelector("#youtube-pip").addEventListener("click", toggleYoutubePictureInPicture);
 document.querySelector("#youtube-theater").addEventListener("click", toggleYoutubeTheater);
 document.querySelector("#youtube-fullscreen").addEventListener("click", toggleYoutubeFullscreen);
+window.addEventListener("popstate", () => {
+  if (window.location.pathname === "/ytplayer/v2/url") {
+    initializeYoutubeEmbed();
+    return;
+  }
+  const viewByPath = {
+    "/library/v2": "library",
+    "/radio/v2": "radio",
+    "/drive/v2": "drive",
+    "/youtube/v2": "youtube",
+  };
+  activateView(viewByPath[window.location.pathname] || "library", false);
+});
+
 document.querySelectorAll(".nav-item").forEach((button) => {
   button.addEventListener("click", () => activateView(button.dataset.view));
 });
 document.addEventListener("keydown", (event) => {
-  if (event.code === "Space" && !["INPUT", "TEXTAREA", "BUTTON"].includes(document.activeElement.tagName)) {
+  if (event.code === "Escape") {
+    exitYoutubeModes();
+  }
+  const editingField = ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(document.activeElement.tagName);
+  if (editingField) return;
+  if (event.code === state.shortcuts.play) {
     event.preventDefault();
     togglePlayback();
-  }
-  if (event.code === "ArrowRight" && !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) {
-    state.activeMedia.currentTime += 5;
-  }
-  if (event.code === "ArrowLeft" && !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) {
-    state.activeMedia.currentTime = Math.max(0, state.activeMedia.currentTime - 5);
+  } else if (event.code === state.shortcuts.next) {
+    event.preventDefault();
+    playNext(1);
+  } else if (event.code === state.shortcuts.previous) {
+    event.preventDefault();
+    playNext(-1);
   }
 });
+let deferredInstallPrompt = null;
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  const installButton = document.querySelector("#pwa-install");
+  installButton.hidden = false;
+});
+document.querySelector("#pwa-install")?.addEventListener("click", async () => {
+  if (!deferredInstallPrompt) return;
+  await deferredInstallPrompt.prompt();
+  await deferredInstallPrompt.userChoice;
+  deferredInstallPrompt = null;
+  document.querySelector("#pwa-install").hidden = true;
+});
+window.addEventListener("appinstalled", () => {
+  document.querySelector("#pwa-install").hidden = true;
+});
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
+}
 window.addEventListener("resize", () => {
   toggleInspector(state.inspectorOpen);
   drawVisualizer();
@@ -2657,13 +2884,25 @@ function registerUpgradeControls() {
 
 bindPlayerEvents();
 registerUpgradeControls();
+initializePlayerShortcuts();
+for (const action of Object.keys(allowedShortcutCodes)) {
+  document.querySelector(`#shortcut-${action}`).addEventListener("change", setPlayerShortcuts);
+}
 toggleInspector(state.inspectorOpen);
 initializeLocalPlaylists();
 initializeTrackCollections();
 initializePlaybackHistory();
 initializeCrossfadeSettings();
 initializeEqualizerSettings();
+initializeTheme();
+document.querySelector("#theme-select")?.addEventListener("change", (event) => applyTheme(event.currentTarget.value));
 initializeYoutubeEmbed();
+const startupViewByPath = {
+  "/radio/v2": "radio",
+  "/drive/v2": "drive",
+  "/youtube/v2": "youtube",
+};
+activateView(startupViewByPath[window.location.pathname] || "library", false);
 drawVisualizer();
 loadLibrary();
 startDevAutoRefresh();

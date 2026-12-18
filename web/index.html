@@ -3,7 +3,9 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#151a16">
+    <meta name="referrer" content="strict-origin-when-cross-origin">
+    <meta name="theme-color" content="#07111f">
+    <link rel="manifest" href="/manifest.json">
     <title>Music.Player</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -12,6 +14,11 @@
     <script src="/app.js" defer></script>
   </head>
   <body>
+    <div class="loading-screen" id="loading-screen" hidden aria-live="polite" aria-label="Loading file">
+      <div class="loading-orbit"><span></span><span></span><span></span><i></i></div>
+      <div class="loading-copy"><strong id="loading-title">Loading file</strong><span id="loading-detail">Preparing local media</span></div>
+      <div class="loading-progress"><span></span></div>
+    </div>
     <div class="app-frame">
       <header class="topbar">
         <a class="brand" href="#library" aria-label="Music.Player home">
@@ -20,6 +27,9 @@
         </a>
         <div class="server-status"><span class="status-light"></span><span id="server-label">LOCAL PLAYER</span><span class="status-divider"></span><span id="port-label">READY</span></div>
         <div class="top-actions">
+          <button class="header-share-button" id="share-current-track" type="button" title="Share the selected local track" aria-label="Share selected local track">SHARE</button>
+          <button class="inspector-toggle" id="pwa-install" type="button" hidden>Install app</button>
+          <label class="theme-picker" for="theme-select"><span class="visually-hidden">Color theme</span><select id="theme-select" aria-label="Color theme"><option value="blue">Blue</option><option value="ocean">Ocean</option><option value="violet">Violet</option><option value="forest">Forest</option><option value="sunset">Sunset</option><option value="rainbow">Rainbow</option><option value="mono">Mono</option></select></label>
           <button class="inspector-toggle" id="desktop-tools-toggle" type="button">Desktop tools</button>
           <button class="inspector-toggle" id="inspector-toggle" type="button" aria-pressed="false">File inspector</button>
         </div>
@@ -95,6 +105,7 @@
                   <button class="transport" id="next-button" type="button" aria-label="Next track" title="Next">›|</button>
                   <button class="transport small-control" id="repeat-button" type="button" aria-pressed="false" title="Repeat">REPEAT</button>
                 </div>
+                <div class="volume-row"><label for="volume-slider">VOL</label><input id="volume-slider" type="range" min="0" max="100" value="100" aria-label="Volume"><output id="volume-output" for="volume-slider">100%</output></div>
                 <div class="timeline">
                   <span class="time-label" id="elapsed-time">0:00</span>
                   <input id="seek-slider" type="range" min="0" max="1000" value="0" aria-label="Seek">
@@ -134,6 +145,7 @@
               <div class="playlist-toolbar">
                 <label class="visually-hidden" for="local-playlist-name">New playlist name</label><input id="local-playlist-name" type="text" maxlength="60" placeholder="New playlist name">
                 <button class="outline-button" id="local-playlist-create" type="button">Create</button>
+                <button class="outline-button" id="smart-mix-create" type="button">Smart mix</button>
                 <label class="visually-hidden" for="local-playlist-select">Active playlist</label><select id="local-playlist-select" aria-label="Active playlist"><option value="">Select playlist</option></select>
                 <button class="outline-button" id="local-playlist-add-current" type="button">Add current</button>
                 <button class="outline-button" id="local-playlist-delete" type="button">Delete</button>
@@ -227,7 +239,7 @@
               <button class="outline-button" id="youtube-theater" type="button" aria-pressed="false">Theater</button>
               <button class="outline-button" id="youtube-fullscreen" type="button" aria-pressed="false">Full screen</button>
             </div>
-            <div class="drive-frame youtube-frame" id="youtube-frame"><iframe id="youtube-embed" title="YouTube video player" src="https://www.youtube-nocookie.com/embed/0mkhdIo2DGw?rel=0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="origin" allowfullscreen loading="lazy"></iframe></div>
+            <div class="drive-frame youtube-frame" id="youtube-frame"><iframe id="youtube-embed" title="YouTube video player" src="https://www.youtube.com/embed/0mkhdIo2DGw?rel=0&amp;enablejsapi=1&amp;playsinline=1" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen loading="lazy"></iframe></div>
             <section class="youtube-favorites" aria-labelledby="youtube-favorites-heading">
               <div class="section-heading"><div><p class="eyebrow">YOUR COLLECTION</p><h2 id="youtube-favorites-heading">Saved videos <span id="youtube-favorite-count">0</span></h2></div><div class="favorite-tools"><label class="visually-hidden" for="youtube-favorite-filter">Filter favorites by tag</label><select id="youtube-favorite-filter" aria-label="Filter favorites by tag"><option value="">All tags</option></select><button class="outline-button" id="youtube-export-favorites" type="button">Export</button><button class="outline-button" id="youtube-import-favorites" type="button">Import</button><input id="youtube-favorite-file" type="file" accept="application/json,.json" hidden></div></div>
               <div class="youtube-favorite-list" id="youtube-favorite-list" aria-live="polite"></div>

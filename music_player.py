@@ -10,10 +10,13 @@ import mimetypes
 import os
 import queue
 import re
+import secrets
+import hmac
 import ssl
 import tempfile
 import sys
 from functools import lru_cache, partial
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
@@ -84,6 +87,14 @@ def user_music_root() -> Path:
     else:
         base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
     return base / "MusicPlayer" / "music"
+
+
+def share_store_path() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "MusicPlayer" / "shares.json"
 
 
 def safe_upload_filename(value: str) -> str:
@@ -247,13 +258,50 @@ def resolve_media_id(roots: list[Path], value: str, extensions: set[str]) -> Pat
 
 class MusicRequestHandler(BaseHTTPRequestHandler):
     server_version = "MusicPlayer/1.0"
+    shares: dict[str, dict] = {}
+    shares_loaded = False
+
+    @classmethod
+    def load_shares(cls) -> None:
+        if cls.shares_loaded:
+            return
+        try:
+            stored = json.loads(share_store_path().read_text(encoding="utf-8"))
+            if isinstance(stored, dict):
+                cls.shares = {
+                    token: record
+                    for token, record in stored.items()
+                    if isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{64}", token)
+                    and isinstance(record, dict)
+                    and isinstance(record.get("track_id"), str)
+                    and isinstance(record.get("password_salt"), str)
+                    and isinstance(record.get("password_hash"), str)
+                }
+        except (OSError, json.JSONDecodeError):
+            cls.shares = {}
+        cls.shares_loaded = True
+
+    @classmethod
+    def save_shares(cls) -> None:
+        path = share_store_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(cls.shares, indent=2), encoding="utf-8")
+            temporary.replace(path)
+        except OSError:
+            pass
 
     def __init__(self, *args, web_root: Path, roots: list[Path], desktop_events=None, **kwargs):
+        self.load_shares()
         self.web_root = web_root.resolve()
         self.roots = [root.resolve() for root in roots]
         self.upload_root = self.roots[0]
         self.desktop_events = desktop_events
         super().__init__(*args, **kwargs)
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
 
     def do_GET(self) -> None:
         request = urlsplit(self.path)
@@ -276,12 +324,28 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
             self.send_media(parse_qs(request.query).get("id", [""])[0])
         elif request.path == "/api/download":
             self.send_media(parse_qs(request.query).get("id", [""])[0], download=True)
+        elif request.path == "/files/player/v2":
+            self.send_file_v2_index()
+        elif request.path.startswith("/files/player/v2/"):
+            self.send_file_v2(request.path)
+        elif request.path.startswith("/load/file/"):
+            self.send_load_file(request.path)
+        elif request.path.startswith("/share/"):
+            self.send_share_gate(request.path)
+        elif request.path == "/ytplayer/v2/url":
+            self.send_youtube_v2(request.query)
+        elif request.path in {"/radio/v2", "/drive/v2", "/youtube/v2", "/library/v2"}:
+            self.send_static_file("/index.html")
         else:
             self.send_static_file(request.path)
 
     def do_POST(self) -> None:
         request = urlsplit(self.path)
-        if request.path == "/api/upload":
+        if request.path == "/api/share":
+            self.create_share()
+        elif request.path == "/api/share-unlock":
+            self.unlock_share()
+        elif request.path == "/api/upload":
             self.receive_upload(parse_qs(request.query).get("name", [""])[0])
         elif request.path == "/api/desktop-event":
             self.receive_desktop_event()
@@ -325,6 +389,105 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
                     )
         tracks.sort(key=lambda track: track["name"].casefold())
         return {"tracks": tracks, "extensions": sorted(SUPPORTED_MEDIA)}
+
+    def create_share(self) -> None:
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < content_length <= 4096:
+                raise ValueError("Invalid share request")
+            payload = json.loads(self.rfile.read(content_length))
+            track_id = payload.get("trackId")
+            password = payload.get("password")
+            if not isinstance(track_id, str) or not isinstance(password, str):
+                raise ValueError("Track and password are required")
+            password = password.strip()
+            if len(password) < 4 or len(password) > 128:
+                raise ValueError("Password must contain 4 to 128 characters")
+            resolve_media_id(self.roots, track_id, SUPPORTED_MEDIA)
+        except (json.JSONDecodeError, OSError, ValueError) as error:
+            self.send_json({"error": str(error) or "Invalid share request"}, status=400)
+            return
+
+        for _attempt in range(20):
+            token = secrets.token_urlsafe(48)
+            if re.fullmatch(r"[A-Za-z0-9_-]{64}", token) and token not in self.shares:
+                break
+        else:
+            self.send_json({"error": "Could not create a share link"}, status=500)
+            return
+
+        salt = secrets.token_hex(16)
+        password_hash = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("ascii"), 210000).hex()
+        self.shares[token] = {"track_id": track_id, "password_salt": salt, "password_hash": password_hash}
+        self.save_shares()
+        self.send_json({"token": token, "url": f"/share/{token}"}, status=201)
+
+    def unlock_share(self) -> None:
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < content_length <= 4096:
+                raise ValueError("Invalid unlock request")
+            payload = json.loads(self.rfile.read(content_length))
+            token = payload.get("token")
+            password = payload.get("password")
+            if not isinstance(token, str) or not isinstance(password, str):
+                raise ValueError("Invalid unlock request")
+        except (json.JSONDecodeError, OSError, ValueError) as error:
+            self.send_json({"error": str(error) or "Invalid unlock request"}, status=400)
+            return
+
+        record = self.shares.get(token)
+        if record is None:
+            self.send_json({"error": "Share link not found"}, status=404)
+            return
+        try:
+            candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), record["password_salt"].encode("ascii"), 210000).hex()
+        except (KeyError, UnicodeEncodeError, AttributeError):
+            self.send_json({"error": "Share link is invalid"}, status=400)
+            return
+        if not hmac.compare_digest(candidate, record["password_hash"]):
+            self.send_json({"error": "Incorrect password"}, status=401)
+            return
+        try:
+            track = resolve_media_id(self.roots, record["track_id"], SUPPORTED_MEDIA)
+        except (OSError, ValueError):
+            self.send_json({"error": "Shared file is no longer available"}, status=404)
+            return
+        name = track.name
+        self.send_json({"name": name, "url": f"/load/file/{quote(name, safe='')}"})
+
+    def send_share_gate(self, request_path: str) -> None:
+        token = unquote(request_path[len("/share/"):]).strip()
+        record = self.shares.get(token)
+        if record is None:
+            self.send_error(404, "Share link not found")
+            return
+        title = "Protected Music.Player share"
+        content = (
+            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            f"<title>{title}</title><style>"
+            "html,body{margin:0;width:100%;height:100%;background:#07111f;color:#eef7ff;font-family:system-ui,sans-serif}"
+            "body{display:grid;place-items:center}.gate{width:min(390px,calc(100vw - 36px));padding:28px;border:1px solid #294764;background:#0d1d31;border-radius:8px;text-align:center}"
+            "h1{margin:0 0 8px;font-size:24px}p{margin:0 0 20px;color:#a0b5c8}.gate input{width:100%;height:44px;padding:0 12px;border:1px solid #294764;background:#07111f;color:#eef7ff}"
+            "button{width:100%;height:44px;margin-top:10px;border:0;background:#78b7ff;color:#07111f;font-weight:700;cursor:pointer}.status{min-height:18px;margin-top:12px!important;color:#ff719a}"
+            "</style><main class=\"gate\"><h1>Protected share</h1><p>Enter the password to open this file.</p>"
+            "<input id=\"password\" type=\"password\" autocomplete=\"current-password\" placeholder=\"Password\" autofocus>"
+            "<button id=\"unlock\" type=\"button\">UNLOCK</button><p class=\"status\" id=\"status\" role=\"status\"></p></main>"
+            "<script>const token=" + json.dumps(token) + ";"
+            "async function unlock(){const password=document.querySelector('#password').value;const status=document.querySelector('#status');"
+            "const response=await fetch('/api/share-unlock',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,password})});"
+            "const result=await response.json();status.textContent=result.error||'';if(response.ok){location.href=result.url;}}"
+            "document.querySelector('#unlock').addEventListener('click',unlock);"
+            "document.querySelector('#password').addEventListener('keydown',event=>{if(event.key==='Enter')unlock();});</script></html>"
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(content)
 
     def receive_upload(self, requested_name: str) -> None:
         temporary_path = None
@@ -427,7 +590,182 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "private, max-age=3600")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(content)
+        if self.command != "HEAD":
+            self.wfile.write(content)
+
+    def send_file_v2_index(self) -> None:
+        rows = []
+        for track in self.list_tracks()["tracks"]:
+            root_number, separator, relative_name = track["id"].partition("|")
+            if not separator:
+                continue
+            relative_name = quote(relative_name, safe="/")
+            name = escape(track["name"])
+            relative = escape(track["id"].partition("|")[2])
+            size = escape(format(track["size"] / 1024 / 1024, ".1f") + " MB" if track["size"] >= 1024 * 1024 else f"{track['size']} bytes")
+            rows.append(
+                f'<li><a href="/load/file/{quote(track["name"], safe="")}" '
+                f'title="{relative}">{name}</a><span>{escape(track["extension"].upper())} · {size}</span></li>'
+            )
+        content = (
+            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>Music.Player Files</title><style>"
+            "body{margin:0;background:#151a16;color:#ebece1;font-family:system-ui,sans-serif;padding:32px}"
+            "main{max-width:960px;margin:auto}h1{font-size:28px;margin:0 0 8px}p{color:#9da69b}"
+            "ol{margin:24px 0 0;padding:0;list-style:none;border-top:1px solid #39423a}"
+            "li{display:flex;justify-content:space-between;gap:16px;padding:14px 8px;border-bottom:1px solid #39423a}"
+            "li a{color:#ebece1;text-decoration:none}li a:hover{color:#d7ff69}li span{color:#9da69b;font-size:12px;white-space:nowrap}"
+            "@media(max-width:600px){body{padding:18px}li{align-items:flex-start;flex-direction:column;gap:6px}}"
+            "</style><main><h1>Music.Player files</h1><p>All discovered supported media</p><ol>"
+            + "".join(rows)
+            + "</ol></main></html>"
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(content)
+
+    def send_file_v2(self, request_path: str) -> None:
+        relative_route = unquote(request_path[len("/files/player/v2/"):])
+        root_number, separator, relative_name = relative_route.partition("/")
+        if not separator or not relative_name:
+            self.send_error(404, "File not found")
+            return
+        if not root_number.isdigit():
+            self.send_error(404, "File not found")
+            return
+        self.send_media(f"{root_number}|{relative_name}", download=False)
+
+    def loading_duration_for_size(self, size: int) -> int:
+        megabytes = size / (1024 * 1024)
+        if megabytes < 1:
+            return 2
+        if megabytes < 2:
+            return 4
+        if megabytes < 5:
+            return 4
+        if megabytes < 20:
+            return 10
+        return 25
+
+    def send_load_file(self, request_path: str) -> None:
+        requested_name = unquote(request_path[len("/load/file/"):]).strip()
+        matched_track = None
+        for track in self.list_tracks()["tracks"]:
+            if track["name"] == requested_name:
+                matched_track = track
+                break
+            if Path(track["name"]).stem.casefold() == requested_name.casefold():
+                matched_track = track
+
+        if matched_track is None:
+            content = (
+                "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<title>File not found · Music.Player</title><style>body{margin:0;background:#07111f;color:#eef7ff;font-family:system-ui,sans-serif;"
+                "display:grid;place-items:center;min-height:100vh}main{text-align:center}a{color:#78b7ff}</style>"
+                f'<main><h1>File not found</h1><p>{escape(requested_name)}</p><a href="/files/player/v2">Back to files</a></main></html>'
+            ).encode("utf-8")
+            self.send_response(404)
+        else:
+            root_number, separator, relative_name = matched_track["id"].partition("|")
+            if not separator:
+                self.send_error(404, "File not found")
+                return
+            target = f"/files/player/v2/{root_number}/{quote(relative_name, safe='/')}"
+            title = escape(matched_track["name"])
+            loading_seconds = self.loading_duration_for_size(matched_track["size"])
+            content = (
+                "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                f'<meta http-equiv="refresh" content="{loading_seconds};url={escape(target, quote=True)}"><title>Loading {title}</title>'
+                "<style>html,body{margin:0;width:100%;height:100%;overflow:hidden}body{background:radial-gradient(circle at 50% 40%,#1b65a7 0,#0b2a4c 24%,#07111f 62%,#03070d 100%);"
+                "color:#f3f8ff;font-family:system-ui,sans-serif;display:grid;place-items:center}.loader{display:grid;justify-items:center;gap:22px;text-align:center}"
+                ".orb{position:relative;width:min(44vw,190px);aspect-ratio:1;border:2px solid #78b7ff;border-radius:50%;box-shadow:0 0 45px #2f80ed66,inset 0 0 35px #78b7ff22;animation:pulse 1.4s ease-in-out infinite}"
+                ".orb:before,.orb:after{content:'';position:absolute;inset:-14px;border:1px solid #d178ff;border-radius:50%;animation:spin 3s linear infinite}.orb:after{inset:24px;border-color:#65e7c2;animation-direction:reverse}"
+                ".orb i{position:absolute;width:12px;height:12px;border-radius:50%;background:white;left:50%;top:-7px;box-shadow:0 0 18px #fff,0 0 38px #78b7ff;transform-origin:6px calc(50% + 102px);animation:dot 1.2s linear infinite}"
+                "h1{max-width:80vw;margin:0;font-size:clamp(20px,4vw,42px)}p{margin:0;color:#a9bdd2}.progress{width:min(70vw,420px);height:5px;border-radius:99px;background:#ffffff18;overflow:hidden}.progress i{display:block;height:100%;width:0;background:linear-gradient(90deg,#78b7ff,#65e7c2,#d178ff,#ff719a,#78b7ff);animation:load var(--load-duration) linear forwards}"
+                "@keyframes spin{to{transform:rotate(360deg)}}@keyframes pulse{50%{transform:scale(.94)}}@keyframes dot{to{transform:rotate(360deg)}}@keyframes load{from{width:0}to{width:100%}}"
+                "@media(prefers-reduced-motion:reduce){*{animation-duration:.01ms!important}}</style>"
+                f'<body style="--load-duration:{loading_seconds}s"><main class="loader"><div class="orb"><i></i></div><div><h1>{title}</h1><p>Approximate time: {loading_seconds} seconds</p></div><div class="progress"><i></i></div></main></body></html>'
+            ).encode("utf-8")
+            self.send_response(200)
+
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(content)
+
+    def youtube_video_id(self, raw_query: str) -> str | None:
+        value = unquote(raw_query).strip()
+        if value.startswith("="):
+            value = value[1:].strip()
+        elif value.lower().startswith("url="):
+            value = parse_qs(value, keep_blank_values=True).get("url", [""])[0]
+        elif value.lower().startswith("vid="):
+            value = parse_qs(value, keep_blank_values=True).get("vid", [""])[0]
+        elif value.lower().startswith("v="):
+            value = parse_qs(value, keep_blank_values=True).get("v", [""])[0]
+
+        if not value:
+            return None
+        try:
+            url = urlsplit(value)
+        except ValueError:
+            return None
+
+        video_id = None
+        if url.scheme in {"http", "https"}:
+            host = url.hostname.lower() if url.hostname else ""
+            if host == "youtu.be":
+                video_id = url.path.strip("/").split("/")[0]
+            elif host in {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"}:
+                if url.path == "/watch":
+                    video_id = parse_qs(url.query).get("v", [""])[0]
+                elif re.match(r"^/(embed|shorts|live)/", url.path):
+                    video_id = url.path.split("/")[2]
+        elif re.fullmatch(r"[A-Za-z0-9_-]{11}", value):
+            video_id = value
+
+        return video_id if video_id and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) else None
+
+    def send_youtube_v2(self, raw_query: str) -> None:
+        video_id = self.youtube_video_id(raw_query)
+        if video_id is None:
+            content = (
+                "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<title>YouTube Player</title><style>body{margin:0;background:#151a16;color:#ebece1;"
+                "font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh}</style>"
+                "<main><h1>Invalid YouTube URL</h1><p>Use /ytplayer/v2/url?={vidurl}</p></main></html>"
+            ).encode("utf-8")
+            self.send_response(400)
+        else:
+            embed_url = escape(f"https://www.youtube.com/embed/{video_id}?rel=0&enablejsapi=1&playsinline=1", quote=True)
+            content = (
+                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<meta name=\"referrer\" content=\"strict-origin-when-cross-origin\">"
+                "<title>YouTube Player</title><style>"
+                "html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#080a08}"
+                "iframe{width:100%;height:100%;border:0}</style></head><body>"
+                f'<iframe src="{embed_url}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" '
+                'referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></body></html>'
+            ).encode("utf-8")
+            self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(content)
 
     def send_duplicates(self) -> None:
         grouped_files = {}
@@ -608,7 +946,8 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(content)
+        if self.command != "HEAD":
+            self.wfile.write(content)
 
     def log_message(self, format_string: str, *args) -> None:
         print(f"[{self.log_date_time_string()}] {format_string % args}")
