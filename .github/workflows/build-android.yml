@@ -43,7 +43,19 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --stacktrace --no-daemon
+          for attempt in 1 2 3; do
+            echo "Gradle build attempt ${attempt} of 3"
+            if ./gradlew assembleRelease --stacktrace --no-daemon; then
+              exit 0
+            fi
+
+            if [[ "${attempt}" -lt 3 ]]; then
+              delay=$((attempt * 30))
+              echo "Build failed; retrying in ${delay} seconds"
+              sleep "${delay}"
+            fi
+          done
+          exit 1
 
       - name: Prepare release APK
         shell: bash
